@@ -1,10 +1,16 @@
 use solana_sdk::pubkey::Pubkey;
 
 use crate::{
-    dlob::{types::MarketOrder, Direction, OrderKind, Orderbook, Snapshot, TakerOrder, DLOB},
+    dlob::{
+        types::MarketOrder, util::compare_user_orders_at_slot, Direction, OrderDelta, OrderKind,
+        Orderbook, Snapshot, TakerOrder, DLOB,
+    },
     drift_idl::types::{HistoricalOracleData, AMM},
     math::constants::{AMM_RESERVE_PRECISION, PEG_PRECISION},
-    types::{accounts::PerpMarket, MarketId, MarketType, Order, OrderStatus, OrderType},
+    types::{
+        accounts::{PerpMarket, User},
+        MarketId, MarketType, Order, OrderStatus, OrderType,
+    },
 };
 
 fn create_test_order(
@@ -31,6 +37,12 @@ fn create_test_order(
         status: OrderStatus::Open,
         ..Default::default()
     }
+}
+
+fn create_test_user(order: Order) -> User {
+    let mut user = User::default();
+    user.orders[0] = order;
+    user
 }
 
 #[test]
@@ -86,6 +98,53 @@ fn dlob_limit_order_sorting() {
         .map(|o| o.price)
         .collect();
     assert_eq!(ask_prices, vec![250_u64, 300, 350]);
+}
+
+#[test]
+fn dlob_same_logical_limit_price_update_does_not_leave_stale_l3_entry() {
+    let _ = env_logger::try_init();
+    let dlob = DLOB::default();
+    let user = Pubkey::new_unique();
+    let slot = 100;
+
+    dlob.markets.entry(MarketId::perp(0)).or_insert(Orderbook {
+        market: MarketId::perp(0),
+        market_tick_size: 10,
+        ..Default::default()
+    });
+
+    let mut old_order = create_test_order(1, OrderType::Limit, Direction::Long, 100, 10, slot);
+    old_order.post_only = true;
+    old_order.user_order_id = 7;
+
+    let mut new_order = old_order;
+    new_order.price = 110;
+    new_order.auction_start_price = 110;
+    new_order.auction_end_price = 110;
+
+    dlob.insert_order(&user, slot, old_order);
+
+    let old_user = create_test_user(old_order);
+    let new_user = create_test_user(new_order);
+    let (_, deltas) = compare_user_orders_at_slot(user, &old_user, &new_user, slot);
+
+    for delta in deltas {
+        match delta {
+            OrderDelta::Create { order } => dlob.insert_order(&user, slot, order),
+            OrderDelta::Remove { order } => dlob.remove_order(&user, slot, order),
+        }
+    }
+
+    if let Some(book) = dlob.markets.get(&MarketId::new(0, MarketType::Perp)) {
+        book.update_l3_view(1_000, &dlob.metadata, &Default::default());
+    }
+    let l3_book = dlob.get_l3_snapshot(0, MarketType::Perp);
+    let bid_prices: Vec<u64> = l3_book
+        .bids(Some(1_000), None, None)
+        .map(|o| o.price)
+        .collect();
+
+    assert_eq!(bid_prices, vec![110], "stale pre-update bid should be gone");
 }
 
 #[test]

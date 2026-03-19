@@ -1,6 +1,9 @@
 use std::hash::{Hash, Hasher};
 
-use crate::types::{accounts::User, Order, OrderStatus};
+use crate::{
+    math::auction::is_auction_complete,
+    types::{accounts::User, Order, OrderStatus, OrderTriggerCondition, OrderType},
+};
 use ahash::AHasher;
 use solana_sdk::pubkey::Pubkey;
 
@@ -28,7 +31,99 @@ pub fn order_hash(user: &Pubkey, order_id: u32) -> u64 {
     hasher.finish()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlacementFingerprint {
+    Market { start_price: i64 },
+    Oracle { end_price_offset: i64 },
+    Limit { price: u64, max_ts: u64 },
+    FloatingLimit { offset_price: i32, max_ts: u64 },
+    Trigger { trigger_price: u64 },
+}
+
+fn placement_fingerprint(order: &Order, slot: u64) -> PlacementFingerprint {
+    match order.order_type {
+        OrderType::Market => PlacementFingerprint::Market {
+            start_price: order.auction_start_price,
+        },
+        OrderType::Oracle => PlacementFingerprint::Oracle {
+            end_price_offset: order.auction_end_price,
+        },
+        OrderType::Limit => {
+            let is_floating = order.oracle_price_offset != 0;
+            let has_auction_price = (order.auction_end_price != 0
+                && order.auction_start_price != 0)
+                && !is_auction_complete(order, slot);
+            match (order.post_only, has_auction_price, is_floating) {
+                (false, true, false) => PlacementFingerprint::Market {
+                    start_price: order.auction_start_price,
+                },
+                (false, true, true) => PlacementFingerprint::Oracle {
+                    end_price_offset: order.auction_end_price,
+                },
+                (false, false, false) | (true, _, false) => PlacementFingerprint::Limit {
+                    price: order.price,
+                    max_ts: order.max_ts as u64,
+                },
+                (false, false, true) | (true, _, true) => PlacementFingerprint::FloatingLimit {
+                    offset_price: order.oracle_price_offset,
+                    max_ts: order.max_ts as u64,
+                },
+            }
+        }
+        OrderType::TriggerMarket => match order.trigger_condition {
+            OrderTriggerCondition::Above | OrderTriggerCondition::Below => {
+                PlacementFingerprint::Trigger {
+                    trigger_price: order.trigger_price,
+                }
+            }
+            OrderTriggerCondition::TriggeredAbove | OrderTriggerCondition::TriggeredBelow => {
+                if order.is_oracle_trigger_market() {
+                    PlacementFingerprint::Oracle {
+                        end_price_offset: order.auction_end_price,
+                    }
+                } else {
+                    PlacementFingerprint::Market {
+                        start_price: order.auction_start_price,
+                    }
+                }
+            }
+        },
+        OrderType::TriggerLimit => match order.trigger_condition {
+            OrderTriggerCondition::Above | OrderTriggerCondition::Below => {
+                PlacementFingerprint::Trigger {
+                    trigger_price: order.trigger_price,
+                }
+            }
+            OrderTriggerCondition::TriggeredAbove | OrderTriggerCondition::TriggeredBelow => {
+                if is_auction_complete(order, slot) {
+                    PlacementFingerprint::Limit {
+                        price: order.price,
+                        max_ts: order.max_ts as u64,
+                    }
+                } else {
+                    PlacementFingerprint::Market {
+                        start_price: order.auction_start_price,
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn needs_reinsert(old: &Order, new: &Order, slot: u64) -> bool {
+    placement_fingerprint(old, slot) != placement_fingerprint(new, slot)
+}
+
 pub fn compare_user_orders(pubkey: Pubkey, old: &User, new: &User) -> (Pubkey, Vec<OrderDelta>) {
+    compare_user_orders_at_slot(pubkey, old, new, 0)
+}
+
+pub fn compare_user_orders_at_slot(
+    pubkey: Pubkey,
+    old: &User,
+    new: &User,
+    slot: u64,
+) -> (Pubkey, Vec<OrderDelta>) {
     let mut deltas = Vec::<OrderDelta>::with_capacity(16);
 
     // an `order_id` may "point" to a different logical order between new/old states due to eventual consistency.
@@ -49,6 +144,10 @@ pub fn compare_user_orders(pubkey: Pubkey, old: &User, new: &User) -> (Pubkey, V
                         || new_order.trigger_condition != existing_order.trigger_condition
                     {
                         // order has cancelled/filled/triggered
+                        deltas.push(OrderDelta::Remove {
+                            order: *existing_order,
+                        });
+                    } else if needs_reinsert(existing_order, new_order, slot) {
                         deltas.push(OrderDelta::Remove {
                             order: *existing_order,
                         });
@@ -294,6 +393,67 @@ mod tests {
 
         let (_, deltas) = compare_user_orders(pubkey, &old, &new);
         assert_order_replacement_deltas(&deltas, 1, 2);
+    }
+
+    #[test]
+    fn dlob_util_test_same_logical_order_price_update_reinserts() {
+        let pubkey = Pubkey::new_unique();
+
+        let mut old_order = create_logical_order(5, 7, OrderStatus::Open);
+        old_order.price = 100;
+        let mut new_order = old_order;
+        new_order.price = 110;
+
+        let old = create_test_user(vec![old_order]);
+        let new = create_test_user(vec![new_order]);
+
+        let (_, deltas) = compare_user_orders_at_slot(pubkey, &old, &new, 100);
+        assert_order_replacement_deltas(&deltas, 5, 5);
+    }
+
+    #[test]
+    fn dlob_util_test_same_logical_order_auction_update_reinserts() {
+        let pubkey = Pubkey::new_unique();
+
+        let mut old_order = create_logical_order(5, 7, OrderStatus::Open);
+        old_order.order_type = OrderType::Limit;
+        old_order.auction_duration = 10;
+        old_order.auction_start_price = 100;
+        old_order.auction_end_price = 200;
+        old_order.post_only = false;
+
+        let mut new_order = old_order;
+        new_order.auction_start_price = 101;
+        new_order.auction_end_price = 201;
+
+        let old = create_test_user(vec![old_order]);
+        let new = create_test_user(vec![new_order]);
+
+        let (_, deltas) = compare_user_orders_at_slot(pubkey, &old, &new, 5);
+        assert_order_replacement_deltas(&deltas, 5, 5);
+    }
+
+    #[test]
+    fn dlob_util_test_same_logical_order_size_update_does_not_reinsert() {
+        let pubkey = Pubkey::new_unique();
+
+        let old_order = create_logical_order(5, 7, OrderStatus::Open);
+        let mut new_order = old_order;
+        new_order.base_asset_amount = old_order.base_asset_amount / 2;
+
+        let old = create_test_user(vec![old_order]);
+        let new = create_test_user(vec![new_order]);
+
+        let (_, deltas) = compare_user_orders_at_slot(pubkey, &old, &new, 100);
+        assert_eq!(
+            deltas.len(),
+            1,
+            "size-only updates should still be overwrite-only"
+        );
+        match &deltas[0] {
+            OrderDelta::Create { order } => assert_eq!(order.order_id, 5),
+            _ => panic!("expected only a create delta for size-only updates"),
+        }
     }
 
     #[test]
