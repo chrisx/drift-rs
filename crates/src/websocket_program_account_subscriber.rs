@@ -1,7 +1,8 @@
 use std::time::Instant;
 
 use crate::solana_sdk::commitment_config::CommitmentConfig;
-use anchor_lang::AnchorDeserialize;
+use anchor_lang::{AnchorDeserialize, Discriminator};
+use bytemuck::Pod;
 use drift_pubsub_client::PubsubClient;
 use futures_util::StreamExt;
 use log::warn;
@@ -15,13 +16,13 @@ use tokio::sync::oneshot;
 use crate::{constants, types::DataAndSlot, UnsubHandle};
 
 #[derive(Clone, Debug)]
-pub struct ProgramAccountUpdate<T: AnchorDeserialize + Send> {
+pub struct ProgramAccountUpdate<T: Send> {
     pub pubkey: String,
     pub data_and_slot: DataAndSlot<T>,
     pub now: Instant,
 }
 
-impl<T: AnchorDeserialize + Send> ProgramAccountUpdate<T> {
+impl<T: Send> ProgramAccountUpdate<T> {
     pub fn new(pubkey: String, data_and_slot: DataAndSlot<T>, now: Instant) -> Self {
         Self {
             pubkey,
@@ -102,8 +103,112 @@ impl WebsocketProgramAccountSubscriber {
                                     if slot >= latest_slot {
                                         latest_slot = slot;
                                         let pubkey = message.value.pubkey;
-                                        let data = &message.value.account.data.decode().expect("account has data");
-                                        let data = T::deserialize(&mut &data[8..]).expect("deserializes T");
+                                        let Some(data) = message.value.account.data.decode() else {
+                                            warn!("{subscription_name}: account update had no decodable data");
+                                            continue;
+                                        };
+                                        if data.len() < 8 {
+                                            warn!("{subscription_name}: account update shorter than discriminator");
+                                            continue;
+                                        }
+                                        let mut payload = &data[8..];
+                                        let Ok(data) = T::deserialize(&mut payload) else {
+                                            warn!("{subscription_name}: account update failed to deserialize");
+                                            continue;
+                                        };
+                                        on_update(&ProgramAccountUpdate::new(pubkey, DataAndSlot::<T> { slot, data }, Instant::now()));
+                                    }
+                                },
+                                None => {
+                                    log::warn!("{subscription_name}: Ws GPA stream ended unexpectedly");
+                                    break Err(());
+                                }
+                            }
+                        }
+                        _ = &mut unsub_rx => {
+                            warn!("unsubscribing: {subscription_name}");
+                            unsub().await;
+                            break Ok(());
+                        }
+                    }
+                };
+                if res.is_ok() {
+                    break;
+                }
+            }
+        });
+
+        unsub_tx
+    }
+
+    /// Start a GPA subscription task for native zero-copy Drift account types.
+    pub fn subscribe_zero_copy<T, F>(
+        &self,
+        subscription_name: &'static str,
+        on_update: F,
+    ) -> UnsubHandle
+    where
+        T: Discriminator + Pod + Clone + Send + 'static,
+        F: 'static + Send + Fn(&ProgramAccountUpdate<T>),
+    {
+        let account_config = RpcAccountInfoConfig {
+            commitment: Some(self.options.commitment),
+            encoding: Some(self.options.encoding),
+            ..Default::default()
+        };
+        let config = RpcProgramAccountsConfig {
+            filters: Some(self.options.filters.clone()),
+            account_config,
+            ..Default::default()
+        };
+
+        let (unsub_tx, mut unsub_rx) = oneshot::channel::<()>();
+        let url = self.url.clone();
+
+        tokio::spawn(async move {
+            let mut latest_slot = 0;
+            loop {
+                let pubsub = match PubsubClient::new(&url).await {
+                    Ok(pubsub) => pubsub,
+                    Err(err) => {
+                        log::error!("GPA stream connect failed: {err:?}");
+                        continue;
+                    }
+                };
+                let (mut accounts, unsub) = match pubsub
+                    .program_subscribe(&constants::PROGRAM_ID, Some(config.clone()))
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        log::error!("GPA stream subscribe failed: {err:?}");
+                        continue;
+                    }
+                };
+
+                let res = loop {
+                    tokio::select! {
+                        biased;
+                        message = accounts.next() => {
+                            match message {
+                                Some(message) => {
+                                    let slot = message.context.slot;
+                                    if slot >= latest_slot {
+                                        latest_slot = slot;
+                                        let pubkey = message.value.pubkey;
+                                        let Some(data) = message.value.account.data.decode() else {
+                                            warn!("{subscription_name}: account update had no decodable data");
+                                            continue;
+                                        };
+                                        if data.len() != 8 + core::mem::size_of::<T>() {
+                                            warn!("{subscription_name}: account update length did not match expected zero-copy account");
+                                            continue;
+                                        }
+                                        if &data[..8] != T::DISCRIMINATOR {
+                                            warn!("{subscription_name}: account update discriminator mismatch");
+                                            continue;
+                                        }
+                                        let data = crate::utils::deser_zero_copy::<T>(&data);
                                         on_update(&ProgramAccountUpdate::new(pubkey, DataAndSlot::<T> { slot, data }, Instant::now()));
                                     }
                                 },
