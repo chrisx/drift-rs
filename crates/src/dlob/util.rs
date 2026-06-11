@@ -1,6 +1,9 @@
 use std::hash::{Hash, Hasher};
 
-use crate::types::{accounts::User, Order, OrderStatus};
+use crate::{
+    math::auction::is_auction_complete,
+    types::{accounts::User, Order, OrderExt, OrderStatus, OrderTriggerCondition, OrderType},
+};
 use ahash::AHasher;
 use solana_pubkey::Pubkey;
 
@@ -28,7 +31,100 @@ pub fn order_hash(user: &Pubkey, order_id: u32) -> u64 {
     hasher.finish()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlacementFingerprint {
+    Market { start_price: i64 },
+    Oracle { end_price_offset: i64 },
+    Limit { price: u64, max_ts: i64 },
+    FloatingLimit { offset_price: i32, max_ts: i64 },
+    Trigger { trigger_price: u64 },
+}
+
+fn placement_fingerprint(order: &Order, slot: u64) -> PlacementFingerprint {
+    match order.order_type {
+        OrderType::Market => PlacementFingerprint::Market {
+            start_price: order.auction_start_price,
+        },
+        OrderType::Oracle => PlacementFingerprint::Oracle {
+            end_price_offset: order.auction_end_price,
+        },
+        OrderType::Limit => {
+            let is_floating = order.oracle_price_offset != 0;
+            let has_auction_price = (order.auction_end_price != 0
+                && order.auction_start_price != 0)
+                && !is_auction_complete(order, slot);
+
+            match (order.post_only, has_auction_price, is_floating) {
+                (false, true, false) => PlacementFingerprint::Market {
+                    start_price: order.auction_start_price,
+                },
+                (false, true, true) => PlacementFingerprint::Oracle {
+                    end_price_offset: order.auction_end_price,
+                },
+                (false, false, false) | (true, _, false) => PlacementFingerprint::Limit {
+                    price: order.price,
+                    max_ts: order.max_ts,
+                },
+                (false, false, true) | (true, _, true) => PlacementFingerprint::FloatingLimit {
+                    offset_price: order.oracle_price_offset,
+                    max_ts: order.max_ts,
+                },
+            }
+        }
+        OrderType::TriggerMarket => match order.trigger_condition {
+            OrderTriggerCondition::Above | OrderTriggerCondition::Below => {
+                PlacementFingerprint::Trigger {
+                    trigger_price: order.trigger_price,
+                }
+            }
+            OrderTriggerCondition::TriggeredAbove | OrderTriggerCondition::TriggeredBelow => {
+                if order.is_oracle_trigger_market() {
+                    PlacementFingerprint::Oracle {
+                        end_price_offset: order.auction_end_price,
+                    }
+                } else {
+                    PlacementFingerprint::Market {
+                        start_price: order.auction_start_price,
+                    }
+                }
+            }
+        },
+        OrderType::TriggerLimit => match order.trigger_condition {
+            OrderTriggerCondition::Above | OrderTriggerCondition::Below => {
+                PlacementFingerprint::Trigger {
+                    trigger_price: order.trigger_price,
+                }
+            }
+            OrderTriggerCondition::TriggeredAbove | OrderTriggerCondition::TriggeredBelow => {
+                if is_auction_complete(order, slot) {
+                    PlacementFingerprint::Limit {
+                        price: order.price,
+                        max_ts: order.max_ts,
+                    }
+                } else {
+                    PlacementFingerprint::Market {
+                        start_price: order.auction_start_price,
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn needs_reinsert(old: &Order, new: &Order, slot: u64) -> bool {
+    placement_fingerprint(old, slot) != placement_fingerprint(new, slot)
+}
+
 pub fn compare_user_orders(pubkey: Pubkey, old: &User, new: &User) -> (Pubkey, Vec<OrderDelta>) {
+    compare_user_orders_at_slot(pubkey, old, new, 0)
+}
+
+pub fn compare_user_orders_at_slot(
+    pubkey: Pubkey,
+    old: &User,
+    new: &User,
+    slot: u64,
+) -> (Pubkey, Vec<OrderDelta>) {
     let mut deltas = Vec::<OrderDelta>::with_capacity(16);
 
     // an `order_id` may "point" to a different logical order between new/old states due to eventual consistency.
@@ -49,6 +145,10 @@ pub fn compare_user_orders(pubkey: Pubkey, old: &User, new: &User) -> (Pubkey, V
                         || new_order.trigger_condition != existing_order.trigger_condition
                     {
                         // order has cancelled/filled/triggered
+                        deltas.push(OrderDelta::Remove {
+                            order: *existing_order,
+                        });
+                    } else if needs_reinsert(existing_order, new_order, slot) {
                         deltas.push(OrderDelta::Remove {
                             order: *existing_order,
                         });
@@ -245,7 +345,23 @@ mod tests {
 
         let (pubkey_out, deltas) = compare_user_orders(pubkey, &old, &new);
         assert_eq!(pubkey_out, pubkey);
-        assert_eq!(deltas.len(), 3);
+        assert_eq!(deltas.len(), 4);
+        assert!(matches!(
+            deltas[0],
+            OrderDelta::Remove { order } if order.order_id == 1
+        ));
+        assert!(matches!(
+            deltas[1],
+            OrderDelta::Remove { order } if order.order_id == 2
+        ));
+        assert!(matches!(
+            deltas[2],
+            OrderDelta::Create { order } if order.order_id == 1
+        ));
+        assert!(matches!(
+            deltas[3],
+            OrderDelta::Create { order } if order.order_id == 3
+        ));
     }
 
     // Helper function to assert order replacement deltas

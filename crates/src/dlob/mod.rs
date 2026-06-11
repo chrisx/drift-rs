@@ -28,6 +28,8 @@ use crate::{
 
 pub mod builder;
 #[cfg(test)]
+mod reinsert_tests;
+#[cfg(test)]
 mod tests;
 pub mod types;
 pub mod util;
@@ -258,7 +260,9 @@ impl DLOBNotifier {
     /// ```
     pub fn user_update(&self, pubkey: Pubkey, old_user: Option<&User>, new_user: &User, slot: u64) {
         let deltas = match old_user {
-            Some(old_user) => crate::dlob::util::compare_user_orders(pubkey, old_user, new_user).1,
+            Some(old_user) => {
+                crate::dlob::util::compare_user_orders_at_slot(pubkey, old_user, new_user, slot).1
+            }
             None => new_user
                 .orders
                 .iter()
