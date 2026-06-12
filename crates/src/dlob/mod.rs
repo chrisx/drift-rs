@@ -418,6 +418,15 @@ impl DLOB {
             .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Clear all dynamic book state while preserving this DLOB instance's configuration.
+    pub fn reset(&self) {
+        self.markets.clear();
+        self.metadata.clear();
+        self.order_events.clear();
+        self.last_modified_slot
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Provides a writer channel into the DLOB which acts as a sink for external events
     pub fn spawn_notifier(&'static self) -> DLOBNotifier {
         let (tx, rx) = crossbeam::channel::bounded(2048);

@@ -148,6 +148,49 @@ fn dlob_same_logical_limit_price_update_does_not_leave_stale_l3_entry() {
 }
 
 #[test]
+fn dlob_reset_clears_books_and_allows_subsequent_inserts() {
+    let dlob = DLOB::default();
+    let user = Pubkey::new_unique();
+    let slot = 100;
+    let order = create_test_order(1, OrderType::Limit, Direction::Long, 100, 10, slot);
+
+    dlob.insert_order(&user, slot, order);
+    if let Some(book) = dlob.markets.get(&MarketId::perp(0)) {
+        book.update_l3_view(1_000, &dlob.metadata, &Default::default());
+    }
+    assert_eq!(
+        dlob.get_l3_snapshot(0, MarketType::Perp)
+            .bids(Some(1_000), None, None)
+            .count(),
+        1
+    );
+
+    dlob.reset();
+
+    assert!(dlob.get_l3_snapshot_safe(0, MarketType::Perp).is_none());
+    assert!(dlob.markets.is_empty());
+    assert!(dlob.metadata.is_empty());
+    assert!(dlob.order_events.is_empty());
+    assert_eq!(
+        dlob.last_modified_slot
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+
+    let next_order = create_test_order(2, OrderType::Limit, Direction::Short, 200, 10, slot + 1);
+    dlob.insert_order(&user, slot + 1, next_order);
+    if let Some(book) = dlob.markets.get(&MarketId::perp(0)) {
+        book.update_l3_view(1_000, &dlob.metadata, &Default::default());
+    }
+    assert_eq!(
+        dlob.get_l3_snapshot(0, MarketType::Perp)
+            .asks(Some(1_000), None, None)
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn dlob_floating_limit_order_sorting() {
     let _ = env_logger::try_init();
     let dlob = DLOB::default();
