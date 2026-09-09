@@ -1,6 +1,9 @@
 use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed=res/drift.json");
+    println!("cargo:rerun-if-changed=crates/src/drift_idl.rs");
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
     if std::env::var("DOCS_RS").is_ok() {
         println!("cargo:warning=docs.rs build detected. skipping idl-gen");
         return Ok(());
@@ -23,6 +26,19 @@ fn generate_idl_types(
     let idl_mod_rs = drift_idl_gen::generate_rust_types(idl_source_path)
         .map_err(|err| format!("generating IDL failed: {err:?}"))?;
 
-    std::fs::write(idl_mod_path, idl_mod_rs)?;
+    write_if_changed(idl_mod_path, idl_mod_rs.as_bytes())?;
     Ok(())
+}
+
+// O(output bytes). Keep the generated file's timestamp stable when generation
+// produces identical bytes; otherwise watching that output retriggers every build.
+// Watching the output as well as the IDL repairs deletion or manual alteration.
+fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    match std::fs::read(path) {
+        Ok(existing) if existing == bytes => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::write(path, bytes)
 }
